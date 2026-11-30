@@ -1,6 +1,6 @@
 # AWS Cloud Lab: 3-Tier Web Application on AWS
 
-A hands-on project where I designed, deployed, secured, and troubleshot a 3-tier web application on AWS: a custom VPC, an ASP.NET Core API on EC2 behind Nginx, and a private PostgreSQL database on Amazon RDS.
+A hands-on project where I designed, deployed, secured, and troubleshot a 3-tier web application on AWS: a custom VPC, a layered ASP.NET Core API on EC2 behind Nginx, and a private, encrypted PostgreSQL database on Amazon RDS that the API reads and writes over SSL.
 
 I built this after earning the **AWS Certified Solutions Architect – Associate** certification, to turn the theory into real, working infrastructure.
 
@@ -42,7 +42,7 @@ flowchart TB
     end
 ```
 
-**Request flow:** Browser → Internet Gateway → public route table → `web-sg` (port 80) → EC2 → Nginx (reverse proxy) → ASP.NET Core API on `localhost:5000` → RDS PostgreSQL over the private network.
+**Request flow:** Browser → Internet Gateway → public route table → `web-sg` (port 80) → EC2 → Nginx (reverse proxy) → ASP.NET Core API on `localhost:5000` (controller → service → repository) → RDS PostgreSQL over the private network, encrypted with SSL.
 
 ---
 
@@ -65,8 +65,25 @@ flowchart TB
 - Placed in a **DB subnet group** of the two private subnets only. **Public access disabled.**
 - **Encryption at rest** with AWS KMS (`aws/rds`).
 - Verified connectivity from the EC2 instance with `psql` (create table, insert, select).
+- Connected the API to RDS using **Npgsql** with **connection pooling** (`NpgsqlDataSource`) and **SSL required** for data in transit.
 
-### 4. Security
+### 4. Application architecture (ASP.NET Core)
+The API follows a **layered architecture** with dependency injection:
+
+```
+Controllers/   → HTTP layer: HealthController, InfoController, VisitsController
+Services/      → Business logic: IVisitService / VisitService
+Repositories/  → Data access (PostgreSQL via Npgsql): IVisitRepository / VisitRepository
+Models/        → Response models: VisitSummary
+Program.cs     → Configuration and dependency injection only
+```
+
+- Each layer depends on an **interface**, so layers are decoupled and testable.
+- `NpgsqlDataSource` is registered as a **singleton** for connection pooling; services and repositories are **scoped** per request.
+- **Parameterized SQL** prevents SQL injection.
+- The app **fails fast** at startup if the connection string is missing, and returns **HTTP 503** (with the real error logged, not exposed) if the database is unreachable.
+
+### 5. Security
 | Layer | Control |
 |---|---|
 | Account | MFA on sign-in, AWS Budgets alert for cost control |
@@ -75,9 +92,10 @@ flowchart TB
 | Firewall: web tier | `web-sg`: HTTP 80 from anywhere, **SSH 22 from my IP only** (`/32`) |
 | Firewall: data tier | `db-sg`: PostgreSQL 5432 allowed **only from `web-sg`** (security-group referencing, not IP addresses) |
 | Server | App runs as a non-root user on an internal port; only Nginx is exposed |
-| Secrets | No passwords or keys committed to this repository (`.gitignore` excludes `*.pem`, build output) |
+| Secrets | DB connection string kept **only on the server** in a root-only file (`/etc/cloudlabapi/cloudlabapi.env`, `chmod 600`), loaded by systemd as an environment variable. Never in code, `appsettings.json`, or Git |
+| Data in transit | `SSL Mode=Require` between the API and RDS |
 
-### 5. Cost management
+### 6. Cost management
 - Free-tier-sized resources, an AWS Budgets alert, and EC2/RDS **stopped when not in use**.
 - No NAT Gateway or Elastic IP kept running, since both are billed hourly.
 
@@ -90,26 +108,36 @@ flowchart TB
 | `GET /` | Basic "running" message |
 | `GET /health` | Health check: `{"status":"healthy"}`, ready for a load balancer health check |
 | `GET /api/info` | Returns the server hostname, UTC time, and environment, useful for seeing which server handled a request behind a load balancer |
+| `GET /api/visits` | Records a visit in **RDS PostgreSQL** and returns the total count: `{"totalVisits":2,"server":"ip-10-0-1-65","time":"..."}`. Proves the full browser → Nginx → API → RDS path |
 
 ---
 
 ## Deployment steps (summary)
 
 ```bash
-# On my laptop: build for Linux
-dotnet publish -c Release -r linux-x64 --self-contained true -o publish
+# On my laptop: build for Linux (output kept OUTSIDE the project folder)
+dotnet publish -c Release -r linux-x64 --self-contained true -o ../CloudLabApi-publish
+tar -czf cloudlabapi.tar.gz -C ../CloudLabApi-publish .
 
-# Copy to EC2
-scp -i cloud-lab-key.pem -r publish ec2-user@<EC2_PUBLIC_IP>:~/cloudlabapi
+# Copy one archive to EC2 (note the ":~/" — without it scp creates a local file)
+scp -i cloud-lab-key.pem cloudlabapi.tar.gz ec2-user@<EC2_PUBLIC_IP>:~/
 
-# On EC2: dependencies and web server
+# On EC2: one-time setup
 sudo dnf install -y nginx libicu
 sudo systemctl enable --now nginx
 
-# Run the API as a service (unit file below), then reload Nginx
-sudo systemctl daemon-reload
-sudo systemctl enable --now cloudlabapi
-sudo nginx -t && sudo systemctl reload nginx
+# On EC2: deploy a new version
+sudo systemctl stop cloudlabapi
+rm -rf ~/cloudlabapi && mkdir ~/cloudlabapi
+tar -xzf ~/cloudlabapi.tar.gz -C ~/cloudlabapi
+chmod +x ~/cloudlabapi/CloudLabApi
+sudo systemctl start cloudlabapi
+
+# Connection string lives only on the server (root-only file)
+sudo mkdir -p /etc/cloudlabapi
+sudo nano /etc/cloudlabapi/cloudlabapi.env
+#   ConnectionStrings__Default=Host=<rds-endpoint>;Port=5432;Database=cloudlab;Username=<user>;Password=<password>;SSL Mode=Require
+sudo chmod 600 /etc/cloudlabapi/cloudlabapi.env
 ```
 
 <details>
@@ -128,6 +156,7 @@ RestartSec=5
 User=ec2-user
 Environment=ASPNETCORE_URLS=http://localhost:5000
 Environment=ASPNETCORE_ENVIRONMENT=Production
+EnvironmentFile=/etc/cloudlabapi/cloudlabapi.env
 
 [Install]
 WantedBy=multi-user.target
@@ -164,12 +193,18 @@ location = /health {
 | App crashed on start: `Aborted (core dumped)` | Self-contained .NET still needs the ICU globalization library, which isn't installed on Amazon Linux 2023 | `sudo dnf install -y libicu` |
 | Browser timed out on `https://` | Only HTTP (port 80) is allowed; port 443 is closed and no certificate is configured | Used `http://` (HTTPS planned with ALB + ACM) |
 | RDS subnet group creation failed | Both selected subnets were in the same AZ (and one was public) | Selected `private-a` and `private-b` across two AZs |
+| `dotnet build` compiled files inside `publish/` | New source files were accidentally created in the old publish output folder, which sits inside the project, and .NET compiles every `.cs` under the project | Moved them to the project root and now publish to a folder **outside** the project |
+| New version never reached the server | `scp` was run without `:~/` after the host, so it created a local file named `ec2-user@<ip>` | Re-ran `scp` with `:~/` and checked `git status` before committing so the stray file wasn't pushed |
+| Connection string pasted at the shell prompt instead of inside the editor | The `;` characters split it into separate shell commands, leaving the password in shell history | Cleared the shell variables and `~/.bash_history`. The database stays protected by private subnets, no public access, and `db-sg` (web tier only); the credential will move to AWS Secrets Manager |
 
 ---
 
 ## Next steps
 
-- [ ] Connect the API to RDS (`/api/visits` endpoint) with the password supplied via environment, then **AWS Secrets Manager** and an **IAM role** for EC2
+- [x] Connect the API to RDS (`/api/visits`) with a layered architecture and the connection string kept out of code
+- [ ] Move the database credential to **AWS Secrets Manager**, read via an **IAM role** on EC2 (no password on the server)
+- [ ] Use a dedicated least-privilege database user instead of the master user
+- [ ] Upgrade from .NET 9 to **.NET 10 (LTS)**
 - [ ] **Application Load Balancer** + **Auto Scaling group** across both AZs
 - [ ] **HTTPS** with AWS Certificate Manager
 - [ ] **CloudWatch** alarms and log collection, **CloudTrail** auditing
@@ -183,7 +218,7 @@ location = /health {
 
 **AWS:** VPC, EC2, RDS (PostgreSQL), IAM, KMS, Security Groups, AWS Budgets
 **Server:** Amazon Linux 2023, Nginx, systemd
-**Application:** C#, ASP.NET Core (.NET), Git
+**Application:** C#, ASP.NET Core Web API (controllers, services, repositories, DI), Npgsql, Git
 
 ---
 

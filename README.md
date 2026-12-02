@@ -1,6 +1,6 @@
 # AWS Cloud Lab: 3-Tier Web Application on AWS
 
-A hands-on project where I designed, deployed, secured, and troubleshot a 3-tier web application on AWS: a custom VPC, a layered ASP.NET Core API on EC2 behind Nginx, and a private, encrypted PostgreSQL database on Amazon RDS that the API reads and writes over SSL.
+A hands-on project where I designed, deployed, secured, and troubleshot a 3-tier web application on AWS: a custom VPC, a layered ASP.NET Core API on EC2 behind Nginx, and a private, encrypted PostgreSQL database on Amazon RDS that the API reads and writes over SSL, with credentials fetched from **AWS Secrets Manager** through an **EC2 IAM role** (no passwords or access keys on the server).
 
 I built this after earning the **AWS Certified Solutions Architect – Associate** certification, to turn the theory into real, working infrastructure.
 
@@ -40,9 +40,12 @@ flowchart TB
 
         EC2 -->|TCP 5432, inside VPC| RDS
     end
+
+    SM[("AWS Secrets Manager<br/>cloudlab/db (KMS-encrypted)")]
+    EC2 -.->|GetSecretValue via IAM role<br/>cloudlab-ec2-role| SM
 ```
 
-**Request flow:** Browser → Internet Gateway → public route table → `web-sg` (port 80) → EC2 → Nginx (reverse proxy) → ASP.NET Core API on `localhost:5000` (controller → service → repository) → RDS PostgreSQL over the private network, encrypted with SSL.
+**Request flow:** Browser → Internet Gateway → public route table → `web-sg` (port 80) → EC2 → Nginx (reverse proxy) → ASP.NET Core API on `localhost:5000` (controller → service → repository) → RDS PostgreSQL over the private network, encrypted with SSL. At startup, the API reads the DB credentials from Secrets Manager using the instance's IAM role.
 
 ---
 
@@ -58,6 +61,7 @@ flowchart TB
 ### 2. Compute (Amazon EC2)
 - `t3.micro` instance running **Amazon Linux 2023** in a public subnet.
 - **Nginx** installed as a reverse proxy, forwarding `/api/*` and `/health` to the .NET app.
+- **IAM role `cloudlab-ec2-role`** attached through an instance profile, giving the app temporary, auto-rotating AWS credentials (no access keys).
 - **ASP.NET Core Web API** published as a self-contained `linux-x64` build, copied with `scp`, and run as a **systemd service** (starts on boot, restarts automatically on failure, runs as a non-root user).
 
 ### 3. Database (Amazon RDS)
@@ -75,6 +79,7 @@ Controllers/   → HTTP layer: HealthController, InfoController, VisitsControlle
 Services/      → Business logic: IVisitService / VisitService
 Repositories/  → Data access (PostgreSQL via Npgsql): IVisitRepository / VisitRepository
 Models/        → Response models: VisitSummary
+Configuration/ → ConnectionStringResolver: builds the connection string from Secrets Manager (AWS SDK)
 Program.cs     → Configuration and dependency injection only
 ```
 
@@ -92,7 +97,8 @@ Program.cs     → Configuration and dependency injection only
 | Firewall: web tier | `web-sg`: HTTP 80 from anywhere, **SSH 22 from my IP only** (`/32`) |
 | Firewall: data tier | `db-sg`: PostgreSQL 5432 allowed **only from `web-sg`** (security-group referencing, not IP addresses) |
 | Server | App runs as a non-root user on an internal port; only Nginx is exposed |
-| Secrets | DB connection string kept **only on the server** in a root-only file (`/etc/cloudlabapi/cloudlabapi.env`, `chmod 600`), loaded by systemd as an environment variable. Never in code, `appsettings.json`, or Git |
+| Secrets | DB credentials stored in **AWS Secrets Manager** (`cloudlab/db`, KMS-encrypted). The app fetches them at startup; **no password on the server**, in `appsettings.json`, or in Git |
+| Server identity | **IAM role** `cloudlab-ec2-role` with a least-privilege inline policy: only `secretsmanager:GetSecretValue` on `cloudlab/db`. Temporary credentials via the Instance Metadata Service, so no access keys are stored |
 | Data in transit | `SSL Mode=Require` between the API and RDS |
 
 ### 6. Cost management
@@ -133,11 +139,11 @@ tar -xzf ~/cloudlabapi.tar.gz -C ~/cloudlabapi
 chmod +x ~/cloudlabapi/CloudLabApi
 sudo systemctl start cloudlabapi
 
-# Connection string lives only on the server (root-only file)
-sudo mkdir -p /etc/cloudlabapi
-sudo nano /etc/cloudlabapi/cloudlabapi.env
-#   ConnectionStrings__Default=Host=<rds-endpoint>;Port=5432;Database=cloudlab;Username=<user>;Password=<password>;SSL Mode=Require
-sudo chmod 600 /etc/cloudlabapi/cloudlabapi.env
+# Credentials come from Secrets Manager (no password on the server).
+# The service only needs the secret's NAME and the region:
+#   Environment=Database__SecretId=cloudlab/db
+#   Environment=AWS_REGION=ap-southeast-2
+aws sts get-caller-identity          # → assumed-role/cloudlab-ec2-role/...
 ```
 
 <details>
@@ -156,11 +162,31 @@ RestartSec=5
 User=ec2-user
 Environment=ASPNETCORE_URLS=http://localhost:5000
 Environment=ASPNETCORE_ENVIRONMENT=Production
-EnvironmentFile=/etc/cloudlabapi/cloudlabapi.env
+Environment=Database__SecretId=cloudlab/db
+Environment=AWS_REGION=ap-southeast-2
 
 [Install]
 WantedBy=multi-user.target
 ```
+</details>
+
+<details>
+<summary>IAM policy on <code>cloudlab-ec2-role</code> (least privilege)</summary>
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadCloudLabDbSecret",
+      "Effect": "Allow",
+      "Action": "secretsmanager:GetSecretValue",
+      "Resource": "arn:aws:secretsmanager:ap-southeast-2:<account-id>:secret:cloudlab/db-*"
+    }
+  ]
+}
+```
+Verified from the instance: reading `cloudlab/db` works, while `list-secrets` and `s3 ls` return **AccessDenied**.
 </details>
 
 <details>
@@ -195,14 +221,15 @@ location = /health {
 | RDS subnet group creation failed | Both selected subnets were in the same AZ (and one was public) | Selected `private-a` and `private-b` across two AZs |
 | `dotnet build` compiled files inside `publish/` | New source files were accidentally created in the old publish output folder, which sits inside the project, and .NET compiles every `.cs` under the project | Moved them to the project root and now publish to a folder **outside** the project |
 | New version never reached the server | `scp` was run without `:~/` after the host, so it created a local file named `ec2-user@<ip>` | Re-ran `scp` with `:~/` and checked `git status` before committing so the stray file wasn't pushed |
-| Connection string pasted at the shell prompt instead of inside the editor | The `;` characters split it into separate shell commands, leaving the password in shell history | Cleared the shell variables and `~/.bash_history`. The database stays protected by private subnets, no public access, and `db-sg` (web tier only); the credential will move to AWS Secrets Manager |
+| Connection string pasted at the shell prompt instead of inside the editor | The `;` characters split it into separate shell commands, leaving the password in shell history | Cleared the shell variables and `~/.bash_history`. The database stays protected by private subnets, no public access, and `db-sg` (web tier only); the credential has since been moved to AWS Secrets Manager and the file deleted |
 
 ---
 
 ## Next steps
 
 - [x] Connect the API to RDS (`/api/visits`) with a layered architecture and the connection string kept out of code
-- [ ] Move the database credential to **AWS Secrets Manager**, read via an **IAM role** on EC2 (no password on the server)
+- [x] Move the database credential to **AWS Secrets Manager**, read via an **IAM role** on EC2 (no password on the server)
+- [ ] Enable **secret rotation** in Secrets Manager
 - [ ] Use a dedicated least-privilege database user instead of the master user
 - [ ] Upgrade from .NET 9 to **.NET 10 (LTS)**
 - [ ] **Application Load Balancer** + **Auto Scaling group** across both AZs
@@ -216,9 +243,9 @@ location = /health {
 
 ## Tech stack
 
-**AWS:** VPC, EC2, RDS (PostgreSQL), IAM, KMS, Security Groups, AWS Budgets
+**AWS:** VPC, EC2, RDS (PostgreSQL), IAM (users, roles, instance profiles), Secrets Manager, KMS, Security Groups, AWS Budgets
 **Server:** Amazon Linux 2023, Nginx, systemd
-**Application:** C#, ASP.NET Core Web API (controllers, services, repositories, DI), Npgsql, Git
+**Application:** C#, ASP.NET Core Web API (controllers, services, repositories, DI), Npgsql, AWS SDK for .NET, Git
 
 ---
 

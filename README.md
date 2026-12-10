@@ -1,6 +1,6 @@
-# AWS Cloud Lab: 3-Tier Web Application on AWS
+# AWS Cloud Lab: Highly Available 3-Tier Web Application on AWS
 
-A hands-on project where I designed, deployed, secured, and troubleshot a 3-tier web application on AWS: a custom VPC, a layered ASP.NET Core API on EC2 behind Nginx, and a private, encrypted PostgreSQL database on Amazon RDS that the API reads and writes over SSL, with credentials fetched from **AWS Secrets Manager** through an **EC2 IAM role** (no passwords or access keys on the server).
+A hands-on project where I designed, deployed, secured, monitored and troubleshot a highly available 3-tier web application on AWS: a custom VPC, an **Application Load Balancer** in front of an **EC2 Auto Scaling group** running a layered ASP.NET Core API behind Nginx, and a private, encrypted PostgreSQL database on Amazon RDS. Database credentials come from **AWS Secrets Manager** through an **EC2 IAM role** (no passwords or access keys on any server), and the whole stack is monitored with **CloudWatch** metrics, alarms, email alerts and centralized logs.
 
 I built this after earning the **AWS Certified Solutions Architect – Associate** certification, to turn the theory into real, working infrastructure.
 
@@ -13,39 +13,43 @@ flowchart TB
     User([User / Browser]) -->|HTTP :80| IGW[Internet Gateway]
 
     subgraph VPC["VPC cloud-lab-vpc (10.0.0.0/16) · ap-southeast-2"]
-        IGW --> PubRT{{public-rt<br/>0.0.0.0/0 → IGW}}
+        IGW --> ALB
 
-        subgraph AZa["Availability Zone A"]
-            PubA["public-a 10.0.1.0/24"]
-            PrivA["private-a 10.0.11.0/24"]
-        end
-        subgraph AZb["Availability Zone B"]
-            PubB["public-b 10.0.2.0/24"]
-            PrivB["private-b 10.0.12.0/24"]
+        subgraph ALBSG["alb-sg: HTTP 80 from anywhere"]
+            ALB["Application Load Balancer<br/>cloudlab-alb · public-a + public-b<br/>health check GET /health"]
         end
 
-        PubRT --- PubA
-        PubRT --- PubB
-
-        subgraph WebSG["Security group: web-sg (HTTP from anywhere, SSH from my IP only)"]
-            EC2["EC2 web-1 · Amazon Linux 2023<br/>Nginx :80 → .NET API :5000 (systemd)"]
+        subgraph ASG["Auto Scaling group cloudlab-web-asg (min 2 · max 3) · web-sg: HTTP 80 from alb-sg only"]
+            EC2a["EC2 · AZ a · public-a<br/>Nginx :80 → .NET API :5000"]
+            EC2b["EC2 · AZ b · public-b<br/>Nginx :80 → .NET API :5000"]
         end
-        PubA --- EC2
 
-        subgraph DBSG["Security group: db-sg (5432 from web-sg only)"]
+        ALB --> EC2a
+        ALB --> EC2b
+
+        subgraph DBSG["db-sg: 5432 from web-sg only · private-a + private-b"]
             RDS[("Amazon RDS PostgreSQL<br/>private, encrypted (KMS)")]
         end
-        PrivA --- RDS
-        PrivB --- RDS
 
-        EC2 -->|TCP 5432, inside VPC| RDS
+        EC2a -->|TCP 5432, SSL| RDS
+        EC2b -->|TCP 5432, SSL| RDS
     end
 
-    SM[("AWS Secrets Manager<br/>cloudlab/db (KMS-encrypted)")]
-    EC2 -.->|GetSecretValue via IAM role<br/>cloudlab-ec2-role| SM
+    SM[("AWS Secrets Manager<br/>cloudlab/db")]
+    CW["Amazon CloudWatch<br/>metrics · alarms · Logs"]
+    SNS["Amazon SNS<br/>cloudlab-alerts → email"]
+
+    EC2a -.->|GetSecretValue via IAM role| SM
+    EC2b -.->|GetSecretValue via IAM role| SM
+    EC2a -.->|CloudWatch agent: logs, memory, disk| CW
+    EC2b -.->|CloudWatch agent: logs, memory, disk| CW
+    ALB -.->|UnHealthyHostCount, requests| CW
+    CW -->|alarm| SNS
 ```
 
-**Request flow:** Browser → Internet Gateway → public route table → `web-sg` (port 80) → EC2 → Nginx (reverse proxy) → ASP.NET Core API on `localhost:5000` (controller → service → repository) → RDS PostgreSQL over the private network, encrypted with SSL. At startup, the API reads the DB credentials from Secrets Manager using the instance's IAM role.
+**Request flow:** Browser → Internet Gateway → ALB (`alb-sg`, port 80) → a healthy server in the target group (`web-sg` accepts port 80 **only from `alb-sg`**) → Nginx → ASP.NET Core API on `localhost:5000` (controller → service → repository) → RDS PostgreSQL over the private network, encrypted with SSL (`db-sg` accepts 5432 **only from `web-sg`**). At startup, each server reads the DB credentials from Secrets Manager using its IAM role.
+
+Each layer accepts traffic only from the layer in front of it: **Internet → alb-sg → web-sg → db-sg**.
 
 ---
 
@@ -59,19 +63,40 @@ flowchart TB
 - Auto-assign public IPv4 enabled only on the public subnets.
 
 ### 2. Compute (Amazon EC2)
-- `t3.micro` instance running **Amazon Linux 2023** in a public subnet.
-- **Nginx** installed as a reverse proxy, forwarding `/api/*` and `/health` to the .NET app.
-- **IAM role `cloudlab-ec2-role`** attached through an instance profile, giving the app temporary, auto-rotating AWS credentials (no access keys).
-- **ASP.NET Core Web API** published as a self-contained `linux-x64` build, copied with `scp`, and run as a **systemd service** (starts on boot, restarts automatically on failure, runs as a non-root user).
+- **Amazon Linux 2023** on `t3.micro`.
+- **Nginx** as a reverse proxy, forwarding `/api/*` and `/health` to the .NET app.
+- **ASP.NET Core Web API** published as a self-contained `linux-x64` build and run as a **systemd service** (starts on boot, restarts on failure, runs as a non-root user, logs to `/var/log/cloudlabapi/app.log`).
+- **IAM role `cloudlab-ec2-role`** attached through an instance profile, giving each server temporary, auto-rotating AWS credentials (no access keys).
+- The first server (`web-1`) is now the **build server**: changes are made there once and captured in a new AMI.
 
-### 3. Database (Amazon RDS)
-- **PostgreSQL** on `db.t4g.micro` (AWS Graviton / ARM).
-- Placed in a **DB subnet group** of the two private subnets only. **Public access disabled.**
-- **Encryption at rest** with AWS KMS (`aws/rds`).
-- Verified connectivity from the EC2 instance with `psql` (create table, insert, select).
-- Connected the API to RDS using **Npgsql** with **connection pooling** (`NpgsqlDataSource`) and **SSL required** for data in transit.
+### 3. High availability (ALB + Auto Scaling)
+- **Golden AMI:** `cloudlab-web-ami-v1`, then `v2` (adds the CloudWatch agent). Every new server boots ready to serve, with no manual setup and **no secrets in the image**.
+- **Launch template** `cloudlab-web-lt` (AMI, `t3.micro`, `web-sg`, IAM instance profile, tags), with **versions**: v1 → v2, and the ASG always uses the default version.
+- **Application Load Balancer** `cloudlab-alb`: internet-facing, nodes in both public subnets, listener `HTTP:80 → cloudlab-tg`.
+- **Target group** `cloudlab-tg`: health check `GET /health` every 15 s, healthy/unhealthy after 2 checks.
+- **Auto Scaling group** `cloudlab-web-asg`: min 2 / max 3, spread across both AZs, **ELB health checks** with a 300 s grace period.
+- **Instance refresh** to roll out a new AMI with zero downtime (launch before terminating).
 
-### 4. Application architecture (ASP.NET Core)
+**Tested:**
+- Refreshing `/api/info` alternates between the two servers' hostnames (load balancing).
+- **Self-healing:** terminating a server, or stopping the app on it, makes the ASG replace it automatically while the site stays up.
+- Opening a server's public IP directly times out, because `web-sg` only accepts traffic from the ALB.
+
+### 4. Database (Amazon RDS)
+- **PostgreSQL** on `db.t4g.micro` (AWS Graviton / ARM), in a **DB subnet group** of the two private subnets only. **Public access disabled.**
+- **Encryption at rest** with AWS KMS (`aws/rds`), **SSL required** for data in transit.
+- The API uses **Npgsql** with **connection pooling** (`NpgsqlDataSource`).
+
+### 5. Monitoring and alerting (CloudWatch + SNS)
+- **Target-tracking scaling policy** `cpu-target-50`: keeps average CPU near 50%. CloudWatch creates the scale-out and scale-in alarms automatically.
+  - **Load-tested with `stress-ng`:** the group scaled **2 → 3** when CPU went above 50%, then back to **2** after CPU stayed below 45% for 15 minutes.
+- **Alarm `cloudlab-unhealthy-host`:** `UnHealthyHostCount > 0` for 2 minutes → **SNS topic `cloudlab-alerts` → email**, plus an email when it recovers (OK).
+  - Tested by stopping the app on one server, with the ASG's `ReplaceUnhealthy` process temporarily suspended so the alarm could fire.
+- **CloudWatch agent** on every server (baked into the AMI):
+  - Log groups `cloudlab/app`, `cloudlab/nginx-access`, `cloudlab/nginx-error`, one log stream per instance ID, 7-day retention.
+  - Custom metrics in the `CloudLab` namespace: `mem_used_percent` and disk `used_percent`, which EC2 doesn't report on its own.
+
+### 6. Application architecture (ASP.NET Core)
 The API follows a **layered architecture** with dependency injection:
 
 ```
@@ -84,26 +109,28 @@ Program.cs     → Configuration and dependency injection only
 ```
 
 - Each layer depends on an **interface**, so layers are decoupled and testable.
-- `NpgsqlDataSource` is registered as a **singleton** for connection pooling; services and repositories are **scoped** per request.
+- `NpgsqlDataSource` is a **singleton** for connection pooling; services and repositories are **scoped** per request.
 - **Parameterized SQL** prevents SQL injection.
-- The app **fails fast** at startup if the connection string is missing, and returns **HTTP 503** (with the real error logged, not exposed) if the database is unreachable.
+- The app **fails fast** at startup if it can't get database settings, and returns **HTTP 503** (with the real error logged, not exposed) if the database is unreachable.
 
-### 5. Security
+### 7. Security
 | Layer | Control |
 |---|---|
-| Account | MFA on sign-in, AWS Budgets alert for cost control |
-| Identity | Dedicated IAM user for CLI/Terraform, no console access, no long-lived keys created until needed |
+| Account | MFA on sign-in, AWS Budgets alert |
+| Identity | Dedicated IAM user for CLI/Terraform with no console access; servers use an IAM role, never access keys |
 | Network | Database in private subnets with no route to the internet and no public IP |
-| Firewall: web tier | `web-sg`: HTTP 80 from anywhere, **SSH 22 from my IP only** (`/32`) |
-| Firewall: data tier | `db-sg`: PostgreSQL 5432 allowed **only from `web-sg`** (security-group referencing, not IP addresses) |
+| Firewall: load balancer | `alb-sg`: HTTP 80 from anywhere. The ALB is the **only public entry point** |
+| Firewall: web tier | `web-sg`: HTTP 80 **only from `alb-sg`**, SSH 22 from my IP only (`/32`) |
+| Firewall: data tier | `db-sg`: PostgreSQL 5432 **only from `web-sg`** (security-group referencing, so new Auto Scaling servers get access automatically) |
 | Server | App runs as a non-root user on an internal port; only Nginx is exposed |
-| Secrets | DB credentials stored in **AWS Secrets Manager** (`cloudlab/db`, KMS-encrypted). The app fetches them at startup; **no password on the server**, in `appsettings.json`, or in Git |
-| Server identity | **IAM role** `cloudlab-ec2-role` with a least-privilege inline policy: only `secretsmanager:GetSecretValue` on `cloudlab/db`. Temporary credentials via the Instance Metadata Service, so no access keys are stored |
+| Secrets | DB credentials in **AWS Secrets Manager** (`cloudlab/db`, KMS-encrypted). No password on any server, in the AMI, in `appsettings.json`, or in Git |
+| Server identity | **IAM role** `cloudlab-ec2-role`: an inline least-privilege policy (`secretsmanager:GetSecretValue` on `cloudlab/db` only) plus the AWS-managed `CloudWatchAgentServerPolicy` |
 | Data in transit | `SSL Mode=Require` between the API and RDS |
 
-### 6. Cost management
-- Free-tier-sized resources, an AWS Budgets alert, and EC2/RDS **stopped when not in use**.
-- No NAT Gateway or Elastic IP kept running, since both are billed hourly.
+### 8. Cost management
+- Free-tier-sized resources, an AWS Budgets alert, and **Cost Explorer** (with credits excluded, to see the real usage cost).
+- At the end of each session: ASG scaled to 0, ALB deleted (it can't be stopped and bills hourly), RDS stopped. The AMIs, launch template, target group and alarms are kept, so the stack comes back in about 10 minutes.
+- No NAT Gateway or Elastic IP, since both bill hourly.
 
 ---
 
@@ -112,38 +139,37 @@ Program.cs     → Configuration and dependency injection only
 | Endpoint | Description |
 |---|---|
 | `GET /` | Basic "running" message |
-| `GET /health` | Health check: `{"status":"healthy"}`, ready for a load balancer health check |
-| `GET /api/info` | Returns the server hostname, UTC time, and environment, useful for seeing which server handled a request behind a load balancer |
-| `GET /api/visits` | Records a visit in **RDS PostgreSQL** and returns the total count: `{"totalVisits":2,"server":"ip-10-0-1-65","time":"..."}`. Proves the full browser → Nginx → API → RDS path |
+| `GET /health` | Health check used by the ALB target group |
+| `GET /api/info` | Server hostname, UTC time and environment. Shows which server behind the ALB answered |
+| `GET /api/visits` | Records a visit in **RDS PostgreSQL** and returns the total count: `{"totalVisits":2,"server":"ip-10-0-1-65","time":"..."}`. Proves the full browser → ALB → Nginx → API → RDS path |
 
 ---
 
-## Deployment steps (summary)
+## How a change reaches production
+
+```
+1. Change web-1 (deploy a new app version, install or configure software)
+2. EC2 → Create image                → cloudlab-web-ami-vN
+3. Launch template → new version     → AMI vN, set as default
+4. Auto Scaling group → Instance refresh (launch before terminating)
+   → new servers from vN replace the old ones, one at a time, with no downtime
+```
+
+Deploying a new app version to web-1:
 
 ```bash
 # On my laptop: build for Linux (output kept OUTSIDE the project folder)
 dotnet publish -c Release -r linux-x64 --self-contained true -o ../CloudLabApi-publish
 tar -czf cloudlabapi.tar.gz -C ../CloudLabApi-publish .
+scp -i cloud-lab-key.pem cloudlabapi.tar.gz ec2-user@<WEB1_PUBLIC_IP>:~/
 
-# Copy one archive to EC2 (note the ":~/" — without it scp creates a local file)
-scp -i cloud-lab-key.pem cloudlabapi.tar.gz ec2-user@<EC2_PUBLIC_IP>:~/
-
-# On EC2: one-time setup
-sudo dnf install -y nginx libicu
-sudo systemctl enable --now nginx
-
-# On EC2: deploy a new version
+# On web-1
 sudo systemctl stop cloudlabapi
 rm -rf ~/cloudlabapi && mkdir ~/cloudlabapi
 tar -xzf ~/cloudlabapi.tar.gz -C ~/cloudlabapi
 chmod +x ~/cloudlabapi/CloudLabApi
 sudo systemctl start cloudlabapi
-
-# Credentials come from Secrets Manager (no password on the server).
-# The service only needs the secret's NAME and the region:
-#   Environment=Database__SecretId=cloudlab/db
-#   Environment=AWS_REGION=ap-southeast-2
-aws sts get-caller-identity          # → assumed-role/cloudlab-ec2-role/...
+curl -s http://localhost/health; echo
 ```
 
 <details>
@@ -164,9 +190,47 @@ Environment=ASPNETCORE_URLS=http://localhost:5000
 Environment=ASPNETCORE_ENVIRONMENT=Production
 Environment=Database__SecretId=cloudlab/db
 Environment=AWS_REGION=ap-southeast-2
+StandardOutput=append:/var/log/cloudlabapi/app.log
+StandardError=append:/var/log/cloudlabapi/app.log
 
 [Install]
 WantedBy=multi-user.target
+```
+Only the secret's **name** is in the file; the password is fetched at startup.
+</details>
+
+<details>
+<summary>CloudWatch agent config: <code>/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json</code></summary>
+
+```json
+{
+  "agent": { "run_as_user": "root" },
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          { "file_path": "/var/log/cloudlabapi/app.log", "log_group_name": "cloudlab/app", "log_stream_name": "{instance_id}", "retention_in_days": 7 },
+          { "file_path": "/var/log/nginx/access.log", "log_group_name": "cloudlab/nginx-access", "log_stream_name": "{instance_id}", "retention_in_days": 7 },
+          { "file_path": "/var/log/nginx/error.log", "log_group_name": "cloudlab/nginx-error", "log_stream_name": "{instance_id}", "retention_in_days": 7 }
+        ]
+      }
+    }
+  },
+  "metrics": {
+    "namespace": "CloudLab",
+    "append_dimensions": { "AutoScalingGroupName": "${aws:AutoScalingGroupName}", "InstanceId": "${aws:InstanceId}" },
+    "metrics_collected": {
+      "mem": { "measurement": ["mem_used_percent"] },
+      "disk": { "measurement": ["used_percent"], "resources": ["/"] }
+    }
+  }
+}
+```
+```bash
+sudo dnf install -y amazon-cloudwatch-agent
+sudo /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s \
+  -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+sudo systemctl enable amazon-cloudwatch-agent
 ```
 </details>
 
@@ -186,7 +250,7 @@ WantedBy=multi-user.target
   ]
 }
 ```
-Verified from the instance: reading `cloudlab/db` works, while `list-secrets` and `s3 ls` return **AccessDenied**.
+Verified from the instance: reading `cloudlab/db` works, while `list-secrets` and `s3 ls` return **AccessDenied**. The role also has the AWS-managed `CloudWatchAgentServerPolicy` for the CloudWatch agent.
 </details>
 
 <details>
@@ -214,37 +278,45 @@ location = /health {
 | Problem | Root cause | Fix |
 |---|---|---|
 | `UNPROTECTED PRIVATE KEY FILE` / `Permission denied (publickey)` | The `.pem` key on Windows was readable by other users, so SSH ignored it | Moved the key to the user profile and restricted permissions with `icacls` |
+| `'ssh' is not recognized` | The OpenSSH folder wasn't in the Windows PATH | Used `C:\Windows\System32\OpenSSH\ssh.exe` and added the folder to PATH |
 | SSH `Connection timed out` | The instance was stopped, and its public IP changes on every stop/start | Started the instance and used the new IP (no Elastic IP, to avoid idle charges) |
 | `chmod: cannot access 'cloudlabapi'` | Linux is case-sensitive; the binary is `CloudLabApi` | Used the exact file name (and Tab completion) |
-| App crashed on start: `Aborted (core dumped)` | Self-contained .NET still needs the ICU globalization library, which isn't installed on Amazon Linux 2023 | `sudo dnf install -y libicu` |
-| Browser timed out on `https://` | Only HTTP (port 80) is allowed; port 443 is closed and no certificate is configured | Used `http://` (HTTPS planned with ALB + ACM) |
+| App crashed on start: `Aborted (core dumped)` | Self-contained .NET still needs the ICU globalization library | `sudo dnf install -y libicu` |
 | RDS subnet group creation failed | Both selected subnets were in the same AZ (and one was public) | Selected `private-a` and `private-b` across two AZs |
-| `dotnet build` compiled files inside `publish/` | New source files were accidentally created in the old publish output folder, which sits inside the project, and .NET compiles every `.cs` under the project | Moved them to the project root and now publish to a folder **outside** the project |
-| New version never reached the server | `scp` was run without `:~/` after the host, so it created a local file named `ec2-user@<ip>` | Re-ran `scp` with `:~/` and checked `git status` before committing so the stray file wasn't pushed |
-| Connection string pasted at the shell prompt instead of inside the editor | The `;` characters split it into separate shell commands, leaving the password in shell history | Cleared the shell variables and `~/.bash_history`. The database stays protected by private subnets, no public access, and `db-sg` (web tier only); the credential has since been moved to AWS Secrets Manager and the file deleted |
+| `dotnet build` compiled files inside `publish/` | New source files were created in the old publish folder inside the project | Moved them to the project root; now publish to a folder **outside** the project |
+| New version never reached the server | `scp` was run without `:~/`, so it created a local file named `ec2-user@<ip>` | Re-ran `scp` with `:~/` and checked `git status` before committing |
+| Connection string pasted at the shell prompt instead of inside the editor | The `;` characters split it into shell commands, leaving the password in history | Cleared the variables and history; the credential was later moved to Secrets Manager |
+| ALB returned **503** | No healthy targets registered in the target group yet | Expected until the Auto Scaling group registered servers |
+| "Not secure" warning on the ALB link | The site uses HTTP; there's no certificate yet | Continue to site (HTTPS with ACM is planned) |
+| Couldn't change the `web-sg` HTTP rule's source from `0.0.0.0/0` to `alb-sg` | AWS doesn't allow changing an existing CIDR rule into a security-group rule | Deleted the rule and added a new one with `alb-sg` as the source |
+| Unhealthy-host alarm never fired | The ASG replaced the broken server (about 1 min) before the alarm's 2-minute window completed | Suspended `ReplaceUnhealthy` for the test, then resumed it |
+| No email when the alarm recovered | Only an "In alarm" notification was configured | Added an "OK" notification to the same SNS topic |
+| Scale-in alarm shows **In alarm** while idle | The group is at its minimum (2) and CPU is below target, so it can't scale in | Normal for target tracking; no change needed |
+| Cost Explorer showed **$0.00** | Credits are subtracted by default | Filtered Charge type to exclude **Credit** to see the real usage cost |
 
 ---
 
 ## Next steps
 
-- [x] Connect the API to RDS (`/api/visits`) with a layered architecture and the connection string kept out of code
-- [x] Move the database credential to **AWS Secrets Manager**, read via an **IAM role** on EC2 (no password on the server)
-- [ ] Enable **secret rotation** in Secrets Manager
-- [ ] Use a dedicated least-privilege database user instead of the master user
-- [ ] Upgrade from .NET 9 to **.NET 10 (LTS)**
-- [ ] **Application Load Balancer** + **Auto Scaling group** across both AZs
+- [x] Connect the API to RDS with a layered architecture
+- [x] Move the database credential to **AWS Secrets Manager**, read via an **IAM role**
+- [x] **Application Load Balancer** + **Auto Scaling group** across both AZs, from a golden AMI
+- [x] **CloudWatch** target-tracking scaling, alarms with **SNS** email alerts, and centralized logs with the CloudWatch agent
+- [ ] **CloudWatch dashboard** and **Logs Insights** queries
 - [ ] **HTTPS** with AWS Certificate Manager
-- [ ] **CloudWatch** alarms and log collection, **CloudTrail** auditing
+- [ ] **CloudTrail** auditing
 - [ ] Rebuild all infrastructure as code with **Terraform**
-- [ ] **AWS Lambda (Python)** to stop EC2/RDS outside working hours (cost optimization)
+- [ ] **AWS Lambda (Python)** to stop resources outside working hours
 - [ ] **Systems Manager Session Manager** to replace SSH
+- [ ] Secret rotation and a least-privilege database user
+- [ ] Upgrade from .NET 9 to **.NET 10 (LTS)**
 
 ---
 
 ## Tech stack
 
-**AWS:** VPC, EC2, RDS (PostgreSQL), IAM (users, roles, instance profiles), Secrets Manager, KMS, Security Groups, AWS Budgets
-**Server:** Amazon Linux 2023, Nginx, systemd
+**AWS:** VPC, EC2, AMIs, launch templates, EC2 Auto Scaling, Elastic Load Balancing (ALB), RDS (PostgreSQL), IAM (users, roles, instance profiles), Secrets Manager, KMS, CloudWatch (metrics, alarms, Logs, agent), SNS, Security Groups, AWS Budgets, Cost Explorer
+**Server:** Amazon Linux 2023, Nginx, systemd, CloudWatch agent
 **Application:** C#, ASP.NET Core Web API (controllers, services, repositories, DI), Npgsql, AWS SDK for .NET, Git
 
 ---

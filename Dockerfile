@@ -10,6 +10,8 @@ RUN dotnet publish -c Release -o /app/publish --no-restore
 
 # ---------- Stage 2: run ----------
 FROM mcr.microsoft.com/dotnet/aspnet:9.0 AS final
+ARG APP_VERSION=local
+ENV APP_VERSION=$APP_VERSION
 WORKDIR /app
 
 COPY --from=build /app/publish .

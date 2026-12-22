@@ -15,6 +15,6 @@ ENV APP_VERSION=$APP_VERSION
 WORKDIR /app
 
 COPY --from=build /app/publish .
-
 EXPOSE 8080
+USER $APP_UID
 ENTRYPOINT ["dotnet", "CloudLabApi.dll"]

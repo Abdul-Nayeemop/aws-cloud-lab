@@ -4,6 +4,15 @@ A hands-on project where I designed, deployed, secured, monitored and troublesho
 
 I built this after earning the **AWS Certified Solutions Architect – Associate** certification, to turn the theory into real, working infrastructure.
 
+### Project journey
+
+| Stage | What I did | Where |
+|---|---|---|
+| 1. Console | Built the 3-tier app by hand in the AWS console (this README) | this repo |
+| 2. Infrastructure as Code | Rebuilt the whole stack in **Terraform**: remote state, modules, alarms, import | [cloudlab-terraform](https://github.com/Abdul-Nayeemop/cloudlab-terraform) |
+| 3. Containers | Packaged the API with **Docker**, pushed to **Amazon ECR**, ran it on **ECS Fargate** | `Dockerfile` here · [cloudlab-ecs](https://github.com/Abdul-Nayeemop/cloudlab-ecs) |
+| 4. CI/CD | **GitHub Actions** builds and pushes every commit to ECR and deploys it to ECS, using **OIDC** (no access keys) | [`.github/workflows`](.github/workflows) · [cloudlab-cicd](https://github.com/Abdul-Nayeemop/cloudlab-cicd) |
+
 ---
 
 ## Architecture
@@ -140,12 +149,45 @@ Program.cs     → Configuration and dependency injection only
 |---|---|
 | `GET /` | Basic "running" message |
 | `GET /health` | Health check used by the ALB target group |
+| `GET /version` | The git commit the running image was built from, e.g. `{"version":"bba5ffb..."}` (`"local"` outside Docker) |
 | `GET /api/info` | Server hostname, UTC time and environment. Shows which server behind the ALB answered |
 | `GET /api/visits` | Records a visit in **RDS PostgreSQL** and returns the total count: `{"totalVisits":2,"server":"ip-10-0-1-65","time":"..."}`. Proves the full browser → ALB → Nginx → API → RDS path |
 
 ---
 
-## How a change reaches production
+## CI/CD with GitHub Actions
+
+![CI/CD pipeline](docs/cicd-pipeline.png)
+
+| Workflow | Trigger | What it does |
+|---|---|---|
+| [`ci.yml`](.github/workflows/ci.yml) | Every push to `main` (pull requests: build only) | `dotnet build` → `docker build` with the commit SHA baked in → gets temporary AWS credentials via OIDC → pushes `cloudlabapi:<commit-sha>` to Amazon ECR |
+| [`deploy.yml`](.github/workflows/deploy.yml) | Manual **Run workflow** | Downloads the current ECS task definition → swaps only the image → registers a new revision → updates the ECS service and waits for a healthy rolling deployment |
+
+**No AWS access keys are stored in GitHub.** GitHub Actions requests a signed OIDC token, and AWS STS exchanges it for credentials that expire after the job. The IAM role ([cloudlab-cicd](https://github.com/Abdul-Nayeemop/cloudlab-cicd), Terraform) trusts only this repository's `main` branch and can only push to the `cloudlabapi` ECR repository and update the one ECS service.
+
+**Traceability:** the image tag and the `/version` endpoint both show the git commit. After a deploy:
+
+```powershell
+curl.exe http://<alb-dns-name>/version     # {"version":"bba5ffbde49a9c172b85f2716e3d98e722c410e8"}
+git log -1 --format=%H                     # bba5ffbde49a9c172b85f2716e3d98e722c410e8
+```
+
+**Why the deploy is manual:** the ECS stack only exists during lab sessions (it is destroyed afterwards to save cost), so an automatic deploy would fail whenever it is down. Building and pushing stay fully automatic.
+
+**Run it locally with Docker Compose** (API + PostgreSQL, same image as on ECS):
+
+```powershell
+copy .env.example .env          # then set POSTGRES_PASSWORD
+docker compose up -d --build
+curl.exe http://localhost:8080/api/visits
+```
+
+---
+
+## How a change reached production (original EC2 version)
+
+Before containers and CI/CD, each release was a manual AMI rollout:
 
 ```
 1. Change web-1 (deploy a new app version, install or configure software)
@@ -293,6 +335,9 @@ location = /health {
 | No email when the alarm recovered | Only an "In alarm" notification was configured | Added an "OK" notification to the same SNS topic |
 | Scale-in alarm shows **In alarm** while idle | The group is at its minimum (2) and CPU is below target, so it can't scale in | Normal for target tracking; no change needed |
 | Cost Explorer showed **$0.00** | Credits are subtracted by default | Filtered Charge type to exclude **Credit** to see the real usage cost |
+| GitHub Actions: `Not authorized to perform sts:AssumeRoleWithWebIdentity` | GitHub's OIDC subject now includes numeric owner and repo IDs (`repo:Abdul-Nayeemop@223870192/aws-cloud-lab@1474431841:ref:refs/heads/main`), so it didn't match the trust policy | Found the real subject in **CloudTrail** (event `AssumeRoleWithWebIdentity`, User name column) and updated the trust policy in Terraform |
+| `curl: (52) Empty reply from server` on a fresh container | `curl` ran before the app finished starting | Waited a few seconds and checked `docker ps` / `docker logs`: the app was fine |
+| `docker build` failed: `open Dockerfile: no such file or directory` | Ran from the home folder; the `.` build context means the current folder | `cd` into the project folder first |
 
 ---
 
@@ -305,7 +350,10 @@ location = /health {
 - [ ] **CloudWatch dashboard** and **Logs Insights** queries
 - [ ] **HTTPS** with AWS Certificate Manager
 - [ ] **CloudTrail** auditing
-- [ ] Rebuild all infrastructure as code with **Terraform**
+- [x] Rebuild all infrastructure as code with **Terraform** ([cloudlab-terraform](https://github.com/Abdul-Nayeemop/cloudlab-terraform))
+- [x] Containerize with **Docker** and run on **Amazon ECS Fargate** ([cloudlab-ecs](https://github.com/Abdul-Nayeemop/cloudlab-ecs))
+- [x] **CI/CD with GitHub Actions** and OIDC: build, push to ECR, deploy to ECS
+- [ ] ECR lifecycle policy (keep the last 10 CI images)
 - [ ] **AWS Lambda (Python)** to stop resources outside working hours
 - [ ] **Systems Manager Session Manager** to replace SSH
 - [ ] Secret rotation and a least-privilege database user
@@ -318,6 +366,8 @@ location = /health {
 **AWS:** VPC, EC2, AMIs, launch templates, EC2 Auto Scaling, Elastic Load Balancing (ALB), RDS (PostgreSQL), IAM (users, roles, instance profiles), Secrets Manager, KMS, CloudWatch (metrics, alarms, Logs, agent), SNS, Security Groups, AWS Budgets, Cost Explorer
 **Server:** Amazon Linux 2023, Nginx, systemd, CloudWatch agent
 **Application:** C#, ASP.NET Core Web API (controllers, services, repositories, DI), Npgsql, AWS SDK for .NET, Git
+**Containers & CI/CD:** Docker (multi-stage builds), Docker Compose, Amazon ECR, Amazon ECS Fargate, GitHub Actions, OIDC (IAM web identity federation)
+**Infrastructure as Code:** Terraform (S3 remote state, modules, import)
 
 ---
 
